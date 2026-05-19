@@ -17,18 +17,20 @@ from timing import PhaseTimer
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 BS = 4
+MICRO_BS = 8
 MAX_PROMPT = 256
 MAX_RESP = 512
 MAX_SEQ = MAX_PROMPT + MAX_RESP
 
 
-def grpo_loss(model, tok, prompts, comps, rewards, dev):
+def grpo_loss_microbatch(model, tok, prompts, comps, rewards, dev, micro_bs=MICRO_BS):
     B = len(prompts)
     G = len(comps) // B
+    N = B * G
 
     mu = rewards.mean(dim=1, keepdim=True)
     std = rewards.std(dim=1, keepdim=True).clamp(min=1e-8)
-    adv = ((rewards - mu) / std).view(B * G).to(dev)
+    adv = ((rewards - mu) / std).view(N).to(dev)
 
     prompts_rep = [p for p in prompts for _ in range(G)]
 
@@ -52,26 +54,42 @@ def grpo_loss(model, tok, prompts, comps, rewards, dev):
         cmask[i] += [0] * plen
         attn[i] += [0] * plen
 
-    ids_t = torch.tensor(ids, dtype=torch.long, device=dev)
-    attn_t = torch.tensor(attn, dtype=torch.long, device=dev)
-    cmask_t = torch.tensor(cmask, dtype=torch.float32, device=dev)
+    ids_all = torch.tensor(ids, dtype=torch.long, device=dev)
+    attn_all = torch.tensor(attn, dtype=torch.long, device=dev)
+    cmask_all = torch.tensor(cmask, dtype=torch.float32, device=dev)
 
-    ntok = int(attn_t.sum().item())
+    ntok = int(attn_all.sum().item())
 
-    out = model(input_ids=ids_t, attention_mask=attn_t)
-    logits = out.logits
+    n_chunks = (N + micro_bs - 1) // micro_bs
+    total_loss = 0.0
 
-    shift_logits = logits[:, :-1, :].contiguous()
-    shift_labels = ids_t[:, 1:].contiguous()
+    for chunk_idx in range(n_chunks):
+        start = chunk_idx * micro_bs
+        end = min(start + micro_bs, N)
+        chunk_size = end - start
 
-    lp = F.log_softmax(shift_logits, dim=-1)
-    tok_lp = lp.gather(-1, shift_labels.unsqueeze(-1)).squeeze(-1)
+        ids_t = ids_all[start:end]
+        attn_t = attn_all[start:end]
+        cmask_t = cmask_all[start:end]
+        adv_chunk = adv[start:end]
 
-    cmask_shift = cmask_t[:, 1:]
-    seq_lp = (tok_lp * cmask_shift).sum(dim=-1)
+        out = model(input_ids=ids_t, attention_mask=attn_t)
+        logits = out.logits
 
-    loss = -(adv * seq_lp).mean()
-    return loss, ntok
+        shift_logits = logits[:, :-1, :].contiguous()
+        shift_labels = ids_t[:, 1:].contiguous()
+
+        lp = F.log_softmax(shift_logits, dim=-1)
+        tok_lp = lp.gather(-1, shift_labels.unsqueeze(-1)).squeeze(-1)
+
+        cmask_shift = cmask_t[:, 1:]
+        seq_lp = (tok_lp * cmask_shift).sum(dim=-1)
+
+        chunk_loss = -(adv_chunk * seq_lp).sum() / N
+        chunk_loss.backward()
+        total_loss += chunk_loss.item() * chunk_size
+
+    return total_loss, ntok
 
 
 def bucket_prepass(llm, data, outdir, seed):
@@ -107,6 +125,7 @@ def run(G, steps, nprompts, outdir, seed, bucket=False):
         tok.pad_token = tok.eos_token
 
     model = AutoModelForCausalLM.from_pretrained(MODEL, torch_dtype=torch.bfloat16, device_map={"": dev})
+    model.gradient_checkpointing_enable()
     model.train()
     model.config.use_cache = False
 
@@ -165,8 +184,7 @@ def run(G, steps, nprompts, outdir, seed, bucket=False):
         try:
             with PhaseTimer() as gt:
                 opt.zero_grad()
-                loss, ntok_upd = grpo_loss(model, tok, prompts, comps, rews_t, dev)
-                loss.backward()
+                loss, ntok_upd = grpo_loss_microbatch(model, tok, prompts, comps, rews_t, dev)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
         except Exception as e:
